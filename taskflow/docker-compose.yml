@@ -1,0 +1,101 @@
+version: "3.9"
+
+services:
+  # ── ML API ──────────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - DATABASE_URL=postgresql://taskflow:${POSTGRES_PASSWORD}@db:5432/taskflow
+      - REDIS_URL=redis://redis:6379
+      - BERT_CHECKPOINT=/app/checkpoints/bert/best_bert_classifier.pt
+      - ENSEMBLE_DIR=/app/checkpoints/ensemble/
+      - CORS_ORIGINS=http://localhost:3000
+    volumes:
+      - ./checkpoints:/app/checkpoints:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── Celery Worker (async inference queue) ────────────────────────────────────
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: celery -A src.worker worker --loglevel=info --concurrency=4
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - DATABASE_URL=postgresql://taskflow:${POSTGRES_PASSWORD}@db:5432/taskflow
+      - REDIS_URL=redis://redis:6379
+      - BERT_CHECKPOINT=/app/checkpoints/bert/best_bert_classifier.pt
+      - ENSEMBLE_DIR=/app/checkpoints/ensemble/
+    volumes:
+      - ./checkpoints:/app/checkpoints:ro
+    depends_on:
+      - redis
+      - db
+    restart: unless-stopped
+
+  # ── PostgreSQL ───────────────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=taskflow
+      - POSTGRES_USER=taskflow
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskflow -d taskflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis (cache + Celery broker) ────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # ── MLflow Tracking ──────────────────────────────────────────────────────────
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.10.2
+    ports:
+      - "5000:5000"
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri postgresql://taskflow:${POSTGRES_PASSWORD}@db:5432/mlflow
+      --default-artifact-root /mlflow/artifacts
+    volumes:
+      - mlflow_artifacts:/mlflow/artifacts
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:
+  mlflow_artifacts:
